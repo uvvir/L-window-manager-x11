@@ -7,9 +7,10 @@ use x11rb::protocol::xproto::*;
 mod mywm;
 
 use mywm::{Mywm};
+mod plugins;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let wm = Mywm::new()?;
+    let mut wm = Mywm::new()?;
 
     wm.init()?;
 

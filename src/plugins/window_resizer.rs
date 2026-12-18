@@ -26,7 +26,7 @@ pub fn resize(windows: &[Window], screen: &Screen, conn: &impl Connection, conf:
 
         conn.configure_window(window, &configure)?;
 
-        let color = &ChangeWindowAttributesAux::new().border_pixel(0xFFFFFF);
+        let color = &ChangeWindowAttributesAux::new().border_pixel(conf.color);
         conn.change_window_attributes(window, color)?;
     }
 

@@ -3,9 +3,11 @@ use x11rb::protocol::{Event, xproto::*};
 use x11rb::rust_connection::RustConnection;
 
 use std::collections::HashMap;
-use std::error::Error;
+use std::env;
+use std::hash::Hash;
 
-use crate::plugins::window_resizer::{self, resize};
+use crate::plugins::helper;
+use crate::plugins::window_resizer::{resize};
 
 // new will connect to the X server and create a new wm instance
 // init will instruct the X server that we want to listen to some events
@@ -16,17 +18,23 @@ use crate::plugins::window_resizer::{self, resize};
 // i think event functions are made for configuration perhaps?
 // im unsure
 
+#[derive(Clone)]
 pub enum ConfAction {
-    SwitchWorkspaces(usize)
+    SwitchWorkspaces(usize),
+    Execute(String)
 }
 
 pub struct Config {
-    pub keybinds: HashMap<Keycode, ConfAction>,
+    pub base_mod: ModMask,
+    pub extra_mod: ModMask,
+    pub keybinds: HashMap<(u16, Keycode), ConfAction>,
     pub gap: i32,
     pub color: u32,
+    pub startup_commands: Vec<String>,
 }
 
 pub struct Mywm {
+    display: String,
     conn: RustConnection,
     screen_num: usize,
     workspaces: Vec<Vec<Window>>,
@@ -39,50 +47,66 @@ impl Mywm {
         &self.conn.setup().roots[self.screen_num]
     }
 
+    // handled inside the WM
     pub fn switch_workspace(&mut self, n: usize) -> Result<(), Box<dyn std::error::Error>> {
-        let switch_num = n as i32;
-
-        if self.current == n {return Ok(());}
-
-        if self.current as i32 == switch_num {
-            return Ok(());
-        }
-
         for w in &self.workspaces[self.current] {
             self.conn.unmap_window(*w)?;
         }
 
-        self.current = switch_num as usize;
+        self.current = n as usize;
 
         for w in &self.workspaces[self.current] {
             self.conn.map_window(*w)?;
         }
+
+        resize(&self.workspaces[self.current], &self.screen(), &self.conn, &self.conf)?;
 
         self.conn.flush()?;
 
         Ok(())
     }
 
+    pub fn startup(&self) {
+        for c in &self.conf.startup_commands {
+            match helper::execute(c, &self.display) {
+                Ok(..) => {},
+                Err(e) => {
+                    println!("Couldn't run {} because of {}", c, e);
+                }
+            }
+        }
+    }
+
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let (conn, screen_num) = x11rb::connect(None)?;
+        let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+        let base_mod = ModMask::M1;
+        let extra_mod = ModMask::CONTROL | base_mod;
 
-        let mut keybinds = HashMap::new();
+        // Default configuration
+        let mut keybinds: HashMap<(u16, Keycode), ConfAction> = HashMap::new();
         let switch_key = [10, 11, 12, 13, 14, 15, 16, 17, 18];
 
         for (i, n) in switch_key.iter().enumerate() {
-            keybinds.insert(*n, ConfAction::SwitchWorkspaces(i));
+            keybinds.insert((u16::from(base_mod), *n), ConfAction::SwitchWorkspaces(i));
         }
 
+        keybinds.insert((u16::from(base_mod), 36 as u8), ConfAction::Execute(String::from("kitty")));
+
         Ok(Mywm {
+            display,
             conn,
             screen_num,
             workspaces: vec![Vec::new(); 9],
             current: 0,
             conf: {
                 Config {
+                    base_mod: base_mod,
+                    extra_mod: extra_mod,
                     keybinds: keybinds,
                     gap: 2,
-                    color: 0xFFFFFF
+                    color: 0xFFFFFF,
+                    startup_commands: vec!["tint2".to_string(), "feh --bg-fill /home/vquery/Downloads/images/TranscodedWallpaper.png".to_string()]
                 }
             }
         })
@@ -97,11 +121,13 @@ impl Mywm {
 
         self.conn.change_window_attributes(screen.root, change)?.check()?;
 
-        for (key, _) in &self.conf.keybinds {
+        for ((m, key), _) in &self.conf.keybinds {
             for extra in [ModMask::from(0u16), ModMask::LOCK, ModMask::M2, ModMask::LOCK | ModMask::M2] {
-                self.conn.grab_key(true, screen.root, ModMask::M1 | extra, *key, GrabMode::ASYNC, GrabMode::ASYNC)?;
+                self.conn.grab_key(true, screen.root, ModMask::from(*m) | extra, *key, GrabMode::ASYNC, GrabMode::ASYNC)?;
             }
         }
+
+        self.startup();
 
         self.conn.flush()?;
 
@@ -154,10 +180,20 @@ impl Mywm {
                     println!("Amount of opened windows currently: {}", self.workspaces[self.current].len());
                 },
                 Event::KeyPress(e) => {
-                    println!("key: {}", &e.detail);
-                    if let Some(&ConfAction::SwitchWorkspaces(n)) = self.conf.keybinds.get(&e.detail) {
-                        self.switch_workspace(n)?;
-                        println!("Current: {}", self.current);
+
+                    let allowed_mods = u16::from(ModMask::SHIFT | ModMask::CONTROL | ModMask::M1 | ModMask::M4);
+                    let mods = u16::from(e.state) & allowed_mods;
+
+                    let action = self.conf.keybinds.get(&(mods, e.detail)).cloned();
+
+                    match action {
+                        Some(ConfAction::SwitchWorkspaces(n)) => self.switch_workspace(n)?,
+                        Some(ConfAction::Execute(c)) => {
+                            if let Err(e) = helper::execute(&c, &self.display) {
+                                println!("Can't run this {}: {}", c, e);
+                            }
+                        },
+                        None => {}
                     }
                 }
                 _ => {}
